@@ -32,6 +32,7 @@ from .checks import Finding
 from .platform_util import atomic_write_text
 from .policy import POLICY_TEMPLATE
 from .process_host import get_process_host
+from .verify import GitError, git_bytes
 
 HOOK_SCRIPT_REL = ".bmad-loop/bmad_loop_hook.py"
 # Markers for bmad-loop-managed hook commands. RELAY_MARKER is shared by
@@ -731,43 +732,26 @@ def _copy_traversable(src, dst: Path, *, skip_existing: bool = False) -> bool:
     return True
 
 
-# Bound on each git call the git-add shield makes. Mirrors `LimitsPolicy.git_timeout_s`'s
-# default rather than reading it: `install` is the pre-run installer surface and holds no
-# Policy — `provision_worktree` is handed paths and profiles, never one — and threading a
-# policy in for this alone would put the installer in the policy's dependency graph. The
-# number matters only as a ceiling on a hung git; the two need not agree.
-_SHIELD_GIT_TIMEOUT_S = 120
+# The git that introduced `extensions.worktreeConfig` and `git config --worktree`,
+# both of which the worktree-scoped shield is built out of (git-worktree(1)).
+_WORKTREE_CONFIG_GIT = (2, 20)
 
 
-def _shield_git(worktree: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
-    """Run one `git -C <worktree> …` for the git-add shield, capturing BYTES.
+def _git_version_at_least(reported: str, want: tuple[int, int]) -> bool:
+    """Is this `git version …` line at least `want`? Anything unreadable is NO.
 
-    Never `check=True`, and every caller branches on `returncode` instead: the
-    shield asks git questions whose "no" is a non-zero rc, not a fault —
-    `config --get` of an unset key exits 1, and that answer is what tells the
-    shield to enable the extension / probe the XDG default.
+    Only `major.minor` is compared, and only from a line that actually starts
+    `git version` — the tail is vendor soup (`2.44.0.windows.1`,
+    `2.39.5 (Apple Git-154)`) and searching the whole string for the first two
+    dotted numbers would happily read a version out of a build tag.
 
-    bytes, not `text=True`: strict decoding would raise `UnicodeDecodeError` out
-    of the git-query arm, whose whole contract is "skip silently", and that type
-    is in neither arm's tuple (#374). POSIX filenames are bytes, so a repo path
-    with bytes invalid in the locale encoding reaches this on a normal box.
-
-    Not yet routed through the `verify` chokepoint AGENTS.md otherwise requires,
-    though the reason has shrunk. `verify.git_bytes` (#377) now offers exactly the
-    shape this helper needs — `CompletedProcess[bytes]` with the rc returned, not
-    raised — so the original blocker is gone. What remains is the guards: through
-    the chokepoint a timeout arrives as `GitError`, which is not a
-    `subprocess.SubprocessError`, and a spawn fault as `GitSpawnError`, which is
-    not an `OSError` — so the `except` tuples wrapping these calls would quietly
-    stop covering what they were written for. Re-deriving all eight is its own
-    change: #389. The 120s bound below is carried meanwhile, so standing outside
-    costs the taxonomy and `LC_ALL=C`, not the timeout.
+    Refusing an unparseable answer is the point rather than a fallback. The only
+    caller uses this to decide whether to make a PERMANENT repo-format change, so
+    the failure it must not have is the optimistic one; a git that will not say
+    what it is does not get that change made on its behalf.
     """
-    return subprocess.run(
-        ["git", "-C", str(worktree), *args],
-        capture_output=True,
-        timeout=_SHIELD_GIT_TIMEOUT_S,
-    )
+    match = re.match(r"git version (\d+)\.(\d+)", reported.strip())
+    return match is not None and (int(match[1]), int(match[2])) >= want
 
 
 def _shield_enable_worktree_config(worktree: Path, common_dir: Path) -> str | None:
@@ -787,24 +771,54 @@ def _shield_enable_worktree_config(worktree: Path, common_dir: Path) -> str | No
     `config.worktree` first — a repo-layout edit the installer has no business
     making behind an operator's back — so the shield degrades instead, and the
     run continues with the tool files unshielded rather than the repo rearranged.
+
+    The version gate runs FIRST, ahead of every probe, for two reasons. `git
+    config --worktree` does not exist before 2.20, so on an older git the write
+    below buys a permanent format change with nothing to show for it — and
+    git-worktree(1) says older git refuses a repository carrying the extension.
+    And `--type=` is itself git 2.18: on an older git the two probes below exit
+    non-zero, which this function reads as "not enabled" and, worse, as "not
+    bare" — silently opening the core.bare gate the paragraph above exists to
+    hold shut. Refusing at the top is what keeps that pair unreachable.
     """
-    probe = _shield_git(worktree, "config", "--type=bool", "--get", "extensions.worktreeConfig")
+    version = git_bytes(worktree, "version")
+    if version.returncode != 0 or not _git_version_at_least(
+        os.fsdecode(version.stdout), _WORKTREE_CONFIG_GIT
+    ):
+        want = f"{_WORKTREE_CONFIG_GIT[0]}.{_WORKTREE_CONFIG_GIT[1]}"
+        found = os.fsdecode(version.stdout).strip() or f"git exited {version.returncode}"
+        return (
+            f"skipped the git-add shield ({worktree}): needs git {want} for "
+            f"extensions.worktreeConfig and `git config --worktree`, but git answered "
+            f"{found!r} — enabling the extension on an older git is a permanent "
+            "repo-format change that would shield nothing"
+        )
+    # EVERY read below names the SHARED config as a file rather than going by
+    # scope. `--local` from a linked worktree already resolves to this same file,
+    # but naming it keeps the checks honest if that ever stops being true — and,
+    # load-bearing for the first of them, it stops a value the operator set
+    # GLOBALLY from answering a question about this repository's format.
+    #
+    # `extensions.*` is repo-format state git honors only from the repo's own
+    # config, so an unscoped `--get extensions.worktreeConfig` asks the wrong file:
+    # a `worktreeConfig = true` in ~/.gitconfig answers it, this returns "already
+    # enabled", the write below never happens, and the activation dies with
+    # `fatal: --worktree cannot be used with multiple working trees unless the
+    # config extension worktreeConfig is enabled` — the shield skipped over a repo
+    # that was one write away from supporting it.
+    shared = str(common_dir / "config")
+    probe = git_bytes(
+        worktree, "config", "--file", shared, "--type=bool", "--get", "extensions.worktreeConfig"
+    )
     if probe.returncode == 0 and os.fsdecode(probe.stdout).strip() == "true":
         return None
-    # Read the SHARED config as a file rather than by scope: `--local` from a
-    # linked worktree already resolves to this same file, but naming it keeps the
-    # check honest if that ever stops being true, and it cannot be answered by a
-    # value the operator set globally.
-    shared = str(common_dir / "config")
-    bare = _shield_git(worktree, "config", "--file", shared, "--type=bool", "--get", "core.bare")
+    bare = git_bytes(worktree, "config", "--file", shared, "--type=bool", "--get", "core.bare")
     if bare.returncode == 0 and os.fsdecode(bare.stdout).strip() == "true":
         refused = "core.bare = true"
-    elif (
-        _shield_git(worktree, "config", "--file", shared, "--get", "core.worktree").returncode == 0
-    ):
+    elif git_bytes(worktree, "config", "--file", shared, "--get", "core.worktree").returncode == 0:
         refused = "core.worktree"
     else:
-        enabled = _shield_git(worktree, "config", "extensions.worktreeConfig", "true")
+        enabled = git_bytes(worktree, "config", "extensions.worktreeConfig", "true")
         if enabled.returncode == 0:
             return None
         detail = os.fsdecode(enabled.stderr).strip() or f"git exited {enabled.returncode}"
@@ -837,15 +851,30 @@ def _shield_inherited_excludes(worktree: Path) -> str:
     """
     try:
         # --type=path so `~/.gitignore` arrives expanded, the way git reads it.
-        answer = _shield_git(worktree, "config", "--type=path", "--get", "core.excludesFile")
+        answer = git_bytes(worktree, "config", "--type=path", "--get", "core.excludesFile")
         if answer.returncode == 0 and answer.stdout.strip():
             source = Path(os.fsdecode(answer.stdout).strip())
+            if not source.is_absolute():
+                # `--type=path` expands `~` and stops there: a RELATIVE value comes
+                # back verbatim (verified, git 2.55). Git resolves such a value
+                # against the worktree's top level; Python would resolve it against
+                # this process's cwd, which is wherever the orchestrator was
+                # launched. Left alone that reads the wrong file or, far more often,
+                # none — and `is_file()` false is silent, so the operator's patterns
+                # would simply not be carried and the activation below would shadow
+                # them anyway. Un-ignoring inside the worktree exactly what this
+                # function exists to preserve.
+                source = worktree / source
         else:
             # git's documented fallback when the key is unset (gitignore(5)).
             xdg = os.environ.get("XDG_CONFIG_HOME")
             source = (Path(xdg) if xdg else Path.home() / ".config") / "git" / "ignore"
         return source.read_text(encoding="utf-8") if source.is_file() else ""
-    except (OSError, UnicodeError, subprocess.SubprocessError):
+    # GitError covers both of the chokepoint's raised faults — a timeout and, as
+    # its GitSpawnError subclass, a git that would not spawn. `subprocess`'s own
+    # types are gone from this tuple because nothing here can raise them any more;
+    # OSError and UnicodeError stay for the file read below the call.
+    except (GitError, OSError, UnicodeError):
         return ""
 
 
@@ -884,32 +913,46 @@ def _worktree_local_exclude(worktree: Path, patterns: Sequence[str]) -> str | No
     `_shield_enable_worktree_config` for the two shapes where enabling it is
     refused outright.
 
-    Best-effort in two arms that must stay separate, because `OSError` means the
+    Every git call goes through `verify.git_bytes`, the chokepoint accessor whose
+    two properties this function is built on: the returncode comes back as an
+    ANSWER rather than a raised fault (`config --get` of an unset key exits 1, and
+    that reply is what tells the shield to enable the extension or fall through to
+    the XDG default), and stdout arrives as BYTES, since POSIX filenames are bytes
+    and a strict decode would raise `UnicodeDecodeError` out of the silent arm
+    below, which promises never to propagate (#374). Standing inside it also buys
+    the `LC_ALL=C` pin and the `limits.git_timeout_s` bound the engine configures.
+
+    Best-effort in two arms that must stay separate, because a fault means the
     opposite thing in each:
 
-    - git unqueryable (not a repo, git missing, a `rev-parse` too old to answer)
-      is an EXPECTED skip — returns None silently. Callers hand this plain temp
-      dirs routinely. Nothing is DECODED in this arm: git's stdout is captured as
-      bytes and decoded in the tail below, because a decode fault is a degrade
-      (git answered; we could not read it), not the silent skip this arm means
-      (#374).
+    - git unqueryable (not a repo, git missing, a `rev-parse` too old to answer,
+      a timeout or spawn failure — both `GitError`) is an EXPECTED skip — returns
+      None silently. Callers hand this plain temp dirs routinely. Nothing is
+      DECODED in this arm: git's stdout is captured as bytes and decoded in the
+      tail below, because a decode fault is a degrade (git answered; we could not
+      read it), not the silent skip this arm means (#374).
     - anything AFTER git answered degrades to a returned reason string the caller
       can surface: a main checkout passed in (nothing to scope to), a refused or
       failed extension enable, a failed activation, `.resolve()` (pre-3.13 a
       symlink loop raises RuntimeError, not OSError), `mkdir`, read/write
-      `OSError`, a later git call timing out or failing to spawn
-      (`SubprocessError`), and either direction of a codec fault
-      (`UnicodeError`) — an exclude file that is not UTF-8 fails the READ, and a
-      pattern carrying a surrogate fails the WRITE, since a seed_globs pattern is
-      built from a real filename and a non-UTF-8 one arrives surrogate-escaped.
-      Silence here is not cosmetic: without the exclude the unit's `git add -A`
-      commits the tool files this provisioning just wrote into the story's merge.
+      `OSError`, a later git call timing out or failing to spawn (`GitError`),
+      and either direction of a codec fault (`UnicodeError`) — an exclude file
+      that is not UTF-8 fails the READ, and a pattern carrying a surrogate fails
+      the WRITE, since a seed_globs pattern is built from a real filename and a
+      non-UTF-8 one arrives surrogate-escaped. Silence here is not cosmetic:
+      without the exclude the unit's `git add -A` commits the tool files this
+      provisioning just wrote into the story's merge.
     """
     # Callers pass POSIX-slash patterns (glob rels via as_posix; config strings as
     # authored); git's exclude is POSIX-slash on every platform, so nothing to fix here.
     try:
-        answered = _shield_git(worktree, "rev-parse", "--absolute-git-dir", "--git-common-dir")
-    except (subprocess.SubprocessError, OSError):
+        answered = git_bytes(worktree, "rev-parse", "--absolute-git-dir", "--git-common-dir")
+    except GitError:
+        # GitError alone, and it is not a narrowing: this `try` wraps the git call
+        # and nothing else, and every fault the chokepoint raises out of one is a
+        # GitError — a timeout directly, a spawn failure as GitSpawnError, which
+        # subclasses it. The `OSError` that used to belong here was the spawn
+        # fault's raw form and is now translated before it arrives.
         return None
     if answered.returncode != 0:
         # not a repo, or a git too old for `--absolute-git-dir` (2.13): the same
@@ -1003,13 +1046,20 @@ def _worktree_local_exclude(worktree: Path, patterns: Sequence[str]) -> str | No
         # LAST, after the file it names exists: git reads core.excludesFile lazily,
         # but a config pointing at a file that a fault above left unwritten would
         # be a shield that silently excludes nothing while reporting a reason.
-        activated = _shield_git(worktree, "config", "--worktree", "core.excludesFile", str(exclude))
+        activated = git_bytes(worktree, "config", "--worktree", "core.excludesFile", str(exclude))
         if activated.returncode != 0:
             detail = os.fsdecode(activated.stderr).strip() or f"git exited {activated.returncode}"
             return f"could not activate the worktree git exclude ({worktree}): {detail}"
+    # GitError is every fault a chokepoint git call can raise here — a timeout, or
+    # a spawn failure as its GitSpawnError subclass. It replaces the
+    # `subprocess.SubprocessError` this tuple used to carry for exactly that pair,
+    # which the chokepoint now translates before it ever reaches this frame.
+    #
     # UnicodeError, not UnicodeDecodeError: the write raises the ENCODE sibling.
-    # Still far short of ValueError-broad, so a programming error still escapes.
-    except (OSError, RuntimeError, UnicodeError, subprocess.SubprocessError) as e:
+    # It no longer covers anything git does — `git_bytes` never decodes — so what
+    # is left for it is the exclude file's own read and write. Still far short of
+    # ValueError-broad, so a programming error still escapes.
+    except (GitError, OSError, RuntimeError, UnicodeError) as e:
         return f"could not update the worktree-local git exclude ({worktree}): {e}"
     return None
 

@@ -19,6 +19,7 @@ from bmad_loop.install import (
     DEV_BASE_SKILLS,
     MODULE_SKILLS,
     _copy_traversable,
+    _git_version_at_least,
     _worktree_local_exclude,
     install_into,
     legacy_exclude_pollution,
@@ -1640,6 +1641,75 @@ def test_shield_refuses_to_enable_extension_over_core_bare(project, tmp_path):
     assert shared_exclude.read_bytes() == before
 
 
+@pytest.mark.parametrize(
+    ("reported", "supported"),
+    [
+        ("git version 2.20.0\n", True),  # the boundary itself
+        ("git version 2.19.4\n", False),  # one minor below it
+        ("git version 2.9.5\n", False),  # numeric, not lexicographic: "9" > "20" as text
+        ("git version 2.44.0.windows.1\n", True),
+        ("git version 2.39.5 (Apple Git-154)\n", True),
+        ("git version 3.0\n", True),
+        ("", False),  # nothing at all: a spawn that produced no stdout
+        ("fatal: not a git repository\n", False),
+        # No `git version` prefix. Refused deliberately: a bare-number answer is
+        # not this program's output, and the caller is about to make a permanent
+        # repo-format change on the strength of it.
+        ("2.55.0\n", False),
+    ],
+)
+def test_git_version_at_least_reads_only_a_git_version_line(reported, supported):
+    """The parse behind the shield's 2.20 gate. Unreadable answers must come back
+    False, because the caller reads False as "do not touch this repository" — an
+    optimistic parse is the only failure mode that costs anything."""
+    assert _git_version_at_least(reported, (2, 20)) is supported
+
+
+def test_shield_refuses_to_enable_extension_over_old_git(project, tmp_path, monkeypatch):
+    """`extensions.worktreeConfig` and `git config --worktree` are both git 2.20.
+    Below that the write buys a PERMANENT repo-format change that shields nothing —
+    and git-worktree(1) says older git refuses a repository carrying the extension.
+    So the version is checked before any of it.
+
+    The gate also sits above the two probes underneath it on purpose: `--type=` is
+    git 2.18, so on an older git the `core.bare` read exits non-zero and is read as
+    "not bare" — the safety gate opening silently. Refusing here keeps that pair
+    unreachable.
+
+    Only the `version` call is faked; every other call runs against the real repo,
+    so the assertion below reads the actual shared config rather than a stub's log.
+    The enable is ALSO made to raise, because "the key is absent afterwards" would
+    hold if the write merely failed.
+
+    Ablation: delete the version gate in `_shield_enable_worktree_config` and this
+    fails — the enable fires, the fake raises, and the key lands in the config."""
+    repo = project.project
+    wt = tmp_path / "wt"
+    verify.worktree_add(repo, wt, "feat", "main")
+    shared_before = (repo / ".git" / "info" / "exclude").read_bytes()
+    real = install_mod.git_bytes
+
+    def ancient(worktree, *args):
+        if args == ("version",):
+            return subprocess.CompletedProcess(
+                args=["git", "version"], returncode=0, stdout=b"git version 2.19.4\n", stderr=b""
+            )
+        if args[:1] == ("config",) and "extensions.worktreeConfig" in args and "--get" not in args:
+            raise AssertionError(f"made a permanent format change on git 2.19.4: {args}")
+        return real(worktree, *args)
+
+    monkeypatch.setattr(install_mod, "git_bytes", ancient)
+
+    reason = _worktree_local_exclude(wt, ["/probe-384"])
+
+    assert reason is not None and "2.19.4" in reason and "git 2.20" in reason
+    # the repo's own format is untouched. Read as TEXT for the reason the sibling
+    # refusal tests give: conftest's git() is check=True and an unset key exits 1.
+    assert "worktreeConfig" not in (repo / ".git" / "config").read_text(encoding="utf-8")
+    assert not _wt_private_exclude(wt).exists()
+    assert (repo / ".git" / "info" / "exclude").read_bytes() == shared_before
+
+
 def test_shield_reuses_already_enabled_extension(project, tmp_path, monkeypatch):
     """A repo that already carries the extension is used as found — the second
     isolated run in a repo must not re-assert a permanent format change, and must
@@ -1656,7 +1726,7 @@ def test_shield_reuses_already_enabled_extension(project, tmp_path, monkeypatch)
     wt = tmp_path / "wt"
     verify.worktree_add(repo, wt, "feat", "main")
     git(repo, "config", "extensions.worktreeConfig", "true")
-    real = install_mod._shield_git
+    real = install_mod.git_bytes
 
     def no_reenable(worktree, *args):
         # reads of the key must still pass through, or nothing works at all
@@ -1664,11 +1734,50 @@ def test_shield_reuses_already_enabled_extension(project, tmp_path, monkeypatch)
             raise AssertionError(f"re-enabled an extension already on: {args}")
         return real(worktree, *args)
 
-    monkeypatch.setattr(install_mod, "_shield_git", no_reenable)
+    monkeypatch.setattr(install_mod, "git_bytes", no_reenable)
 
     assert _worktree_local_exclude(wt, ["/probe-384"]) is None
 
     assert "/probe-384" in _wt_private_exclude(wt).read_text(encoding="utf-8").splitlines()
+
+
+def test_shield_enables_extension_when_only_the_global_config_claims_it(
+    project, tmp_path, monkeypatch
+):
+    """`extensions.*` is repo-format state git honors ONLY from the repository's own
+    config, so the "is it already enabled" question has exactly one legitimate place
+    to be asked. Asked unscoped, a `worktreeConfig = true` in the operator's
+    ~/.gitconfig answers it — the shield concludes the repo is ready, skips the
+    write, and the activation then dies with git's own `--worktree cannot be used
+    with multiple working trees` — a repo one write away from being shielded,
+    skipped over instead.
+
+    The global value is planted through GIT_CONFIG_GLOBAL, pinned around the shield
+    call alone for the reason the XDG test gives at length: an env pin that outlives
+    the code under test changes what git thinks of files already checked out.
+
+    Ablation: drop `--file <shared>` from the extension probe and this fails — the
+    global value is believed, the extension never reaches the repo config, and the
+    activation returns a reason instead of None."""
+    repo = project.project
+    wt = tmp_path / "wt"
+    verify.worktree_add(repo, wt, "feat", "main")
+    fake_global = tmp_path / "gitconfig-with-the-extension"
+    fake_global.write_text("[extensions]\n\tworktreeConfig = true\n", encoding="utf-8")
+
+    with monkeypatch.context() as pinned:
+        pinned.setenv("GIT_CONFIG_GLOBAL", str(fake_global))
+        reason = _worktree_local_exclude(wt, ["/probe-384"])
+
+    assert reason is None
+    # the repo's OWN format was changed, i.e. the global claim was not mistaken
+    # for one about this repository
+    assert "worktreeConfig" in (repo / ".git" / "config").read_text(encoding="utf-8")
+    # ...and the shield it unlocks actually holds, which is what the unscoped probe
+    # cost: without the write above, `config --worktree` cannot store the pointer.
+    assert "/probe-384" in _wt_private_exclude(wt).read_text(encoding="utf-8").splitlines()
+    (wt / "probe-384").write_text("noise\n", encoding="utf-8")
+    assert git(wt, "status", "--short") == ""
 
 
 def test_shield_seeds_users_excludesfile(project, tmp_path):
@@ -1697,6 +1806,42 @@ def test_shield_seeds_users_excludesfile(project, tmp_path):
     assert "mine.log" in lines and "/probe-384" in lines
     (wt / "mine.log").write_text("noise\n", encoding="utf-8")
     assert git(wt, "status", "--short") == ""
+
+
+def test_shield_seeds_a_relative_excludesfile_resolved_like_git(project, tmp_path, monkeypatch):
+    """`--type=path` expands `~` and stops there — a RELATIVE `core.excludesFile`
+    comes back from git verbatim. Git resolves such a value against the worktree's
+    top level; `Path(value)` resolves it against whatever directory the orchestrator
+    happens to have been launched from.
+
+    The miss is silent, which is what makes it worth a test: `is_file()` comes back
+    false, the seed returns "", and the activation below then SHADOWS the operator's
+    real excludes file — so their patterns stop applying inside the worktree and the
+    unit's `git add -A` stages what they told git to ignore.
+
+    `monkeypatch.chdir` is load-bearing, not hygiene. Run from the worktree, the
+    unfixed code resolves the same relative path by accident and this test passes
+    against the bug it exists to catch.
+
+    Ablation: drop the `is_absolute()` branch and this fails — `mine.log` is missing
+    from the private exclude and comes back untracked in the worktree."""
+    repo = project.project
+    wt = tmp_path / "wt"
+    verify.worktree_add(repo, wt, "feat", "main")
+    (wt / "ignores").mkdir()
+    (wt / "ignores" / "global").write_text("mine.log\n", encoding="utf-8")
+    git(repo, "config", "core.excludesFile", "ignores/global")
+    # anywhere that is NOT the worktree, and where no `ignores/global` exists
+    monkeypatch.chdir(tmp_path)
+
+    assert _worktree_local_exclude(wt, ["/probe-384"]) is None
+
+    lines = _wt_private_exclude(wt).read_text(encoding="utf-8").splitlines()
+    assert "mine.log" in lines and "/probe-384" in lines
+    (wt / "mine.log").write_text("noise\n", encoding="utf-8")
+    # `ignores/` is the fixture's own scaffolding, not the subject — it is untracked
+    # either way, so exclude it rather than let it mask the assertion.
+    assert "mine.log" not in git(wt, "status", "--short")
 
 
 def test_shield_seeds_xdg_default_when_unset(project, tmp_path, monkeypatch):
@@ -1757,7 +1902,7 @@ def test_shield_config_fault_skips_shield_entirely(project, tmp_path, monkeypatc
     verify.worktree_add(repo, wt, "feat", "main")
     shared = repo / ".git" / "info" / "exclude"
     before = shared.read_bytes()
-    real = install_mod._shield_git
+    real = install_mod.git_bytes
 
     def fail_worktree_writes(worktree, *args):
         if "--worktree" in args:
@@ -1766,7 +1911,7 @@ def test_shield_config_fault_skips_shield_entirely(project, tmp_path, monkeypatc
             )
         return real(worktree, *args)
 
-    monkeypatch.setattr(install_mod, "_shield_git", fail_worktree_writes)
+    monkeypatch.setattr(install_mod, "git_bytes", fail_worktree_writes)
 
     reason = _worktree_local_exclude(wt, ["/probe-384"])
 
@@ -2035,11 +2180,13 @@ def test_worktree_local_exclude_undecodable_git_output_degrades(tmp_path, monkey
 
     # Dispatches on the subcommand, because the shield asks git several questions
     # now and a stub that answered them all identically would not get past the
-    # first. `shift 2` drops the `-C <worktree>` every call carries. The extension
-    # reads as already enabled so the stub is never asked to change repo state,
-    # and every other `--get` exits 1, git's own "unset".
+    # first. `shift 2` drops the `-C <worktree>` every call carries. The version
+    # clears the 2.20 gate, the extension reads as already enabled so the stub is
+    # never asked to change repo state, and every other `--get` exits 1, git's own
+    # "unset".
     stub.write_bytes(
         b'#!/bin/sh\nshift 2\ncase "$1" in\n'
+        b"version) printf 'git version 2.55.0\\n' ;;\n"
         b"rev-parse) printf '%s\\n' " + sq(gitdir) + b" " + sq(root) + b" ;;\n"
         b'config) case "$*" in\n'
         b"  *--worktree*) exit 0 ;;\n"
@@ -2194,6 +2341,136 @@ def test_provision_worktree_non_git_no_degrade_callback(tmp_path):
 
     assert msgs == []
     assert (wt / ".claude" / "skills" / "bmad-loop-sweep" / "SKILL.md").is_file()
+
+
+# ------------------------------------------- the shield runs on the chokepoint (issue #389)
+#
+# The shield's git used to be a bare `subprocess.run` in this module, so its
+# guards caught `subprocess.SubprocessError` and `OSError` — the raw forms of a
+# timeout and a failed spawn. Through `verify.git_bytes` neither type ever
+# arrives: the chokepoint translates them into `GitError` and its `GitSpawnError`
+# subclass first. Every guard was re-derived for that, and these are the tests
+# that would have caught leaving one behind. Each injects at the boundary the
+# chokepoint actually raises from, which is why the fakes RAISE rather than
+# return a non-zero rc — an rc is an answer here, never a fault.
+
+
+@pytest.mark.parametrize("fault", [verify.GitError, verify.GitSpawnError])
+def test_worktree_local_exclude_git_fault_before_answering_is_a_silent_skip(
+    project, tmp_path, monkeypatch, fault
+):
+    """A git that never answered leaves the FIRST arm's contract untouched: silence.
+    Both classes are covered because they enter differently — a timeout is raised
+    as `GitError` itself, a spawn failure as the `GitSpawnError` subclass — and a
+    guard naming only one of them looks correct until the other happens.
+
+    Ablation: narrow the `rev-parse` guard to `subprocess.SubprocessError` (what it
+    caught before the chokepoint) and both cases fail — the fault propagates out of
+    a function whose whole first arm promises it never will."""
+    wt = tmp_path / "wt"
+    verify.worktree_add(project.project, wt, "feat", "main")
+
+    def unanswerable(worktree, *args):
+        raise fault(f"git {args[0]} did not answer in {worktree}")
+
+    monkeypatch.setattr(install_mod, "git_bytes", unanswerable)
+
+    assert _worktree_local_exclude(wt, ["/probe-389"]) is None
+
+
+def test_worktree_local_exclude_git_fault_after_answering_degrades(project, tmp_path, monkeypatch):
+    """Once `rev-parse` has answered, the same fault means the opposite thing — the
+    shield was owed and did not happen — so it must come back as a reason the
+    caller can journal, not as silence.
+
+    Name-filtered onto the activation so everything before it runs for real; that
+    is also what makes this the SECOND arm rather than the first.
+
+    Ablation: drop `GitError` from the tail's except tuple and this fails — the
+    timeout propagates instead of degrading."""
+    wt = tmp_path / "wt"
+    verify.worktree_add(project.project, wt, "feat", "main")
+    real = install_mod.git_bytes
+
+    def timeout_on_activation(worktree, *args):
+        if "--worktree" in args:
+            raise verify.GitError("git config timed out after 120s")
+        return real(worktree, *args)
+
+    monkeypatch.setattr(install_mod, "git_bytes", timeout_on_activation)
+
+    reason = _worktree_local_exclude(wt, ["/probe-389"])
+
+    assert reason is not None and "timed out" in reason
+
+
+def test_shield_survives_a_git_fault_while_reading_the_users_excludes(
+    project, tmp_path, monkeypatch
+):
+    """The excludes-file seed is best-effort BELOW the shield: a git fault reading
+    the operator's `core.excludesFile` costs their patterns, which is a real loss,
+    but skipping the shield over it would let `git add -A` stage the tool files —
+    strictly worse. So that fault is swallowed there and never reaches the tail.
+
+    Its own guard, its own test: the tail's guard also names `GitError`, so an
+    escape from here degrades into a plausible-looking reason rather than a crash,
+    and only an assertion that the shield SUCCEEDED can tell the two apart.
+
+    Ablation: drop `GitError` from `_shield_inherited_excludes`'s except tuple and
+    this fails — the fault escapes into the tail and returns a reason."""
+    wt = tmp_path / "wt"
+    verify.worktree_add(project.project, wt, "feat", "main")
+    real = install_mod.git_bytes
+
+    def timeout_on_the_excludes_read(worktree, *args):
+        if "core.excludesFile" in args and "--get" in args:
+            raise verify.GitError("git config timed out after 120s")
+        return real(worktree, *args)
+
+    monkeypatch.setattr(install_mod, "git_bytes", timeout_on_the_excludes_read)
+
+    assert _worktree_local_exclude(wt, ["/probe-389"]) is None
+
+    # the shield itself still landed — the seed is what was lost, not the shield
+    assert "/probe-389" in _wt_private_exclude(wt).read_text(encoding="utf-8").splitlines()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX /bin/sh stub git")
+def test_shield_git_calls_carry_the_locale_pin(project, tmp_path, monkeypatch):
+    """`LC_ALL=C` is one of the two things standing outside the chokepoint used to
+    cost (the other, the engine-configured timeout, has no observable seam here).
+    The shield embeds git's stderr verbatim in its degrade reasons, so without the
+    pin those reasons are whatever language the operator's box speaks — and #236
+    exists because a translated git message had already been misread once.
+
+    Recorded from a real child process rather than asserted on the argv: the pin is
+    an `env=` on the spawn, so only the child can testify that it arrived.
+
+    The ambient `LC_ALL` is deliberately set to something else first — without that
+    the recorded value could be "C" because the runner's box already said so, and
+    the ablation below would pass.
+
+    Ablation: spawn with a bare `subprocess.run` (no `env=`) and this fails — the
+    stub records `en_US.UTF-8`."""
+    bin_dir = tmp_path / "stubbin"
+    bin_dir.mkdir()
+    seen = tmp_path / "locale-seen"
+    stub = bin_dir / "git"
+    stub.write_text(
+        f'#!/bin/sh\nprintf "%s\\n" "${{LC_ALL-<unset>}}" >> {seen}\nexit 1\n', encoding="utf-8"
+    )
+    stub.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bin_dir))
+    monkeypatch.setenv("LC_ALL", "en_US.UTF-8")
+
+    # rc 1 from the stub is the "not a repo" answer, i.e. the silent skip — all
+    # this test needs is that one call was spawned at all.
+    assert _worktree_local_exclude(tmp_path / "wt", ["/probe-389"]) is None
+
+    # non-empty is itself an assertion: an unexecutable stub would leave no file,
+    # and every claim below would hold vacuously.
+    recorded = seen.read_text(encoding="utf-8").split()
+    assert recorded and set(recorded) == {"C"}
 
 
 # ----------------------------------------------------------------- hookless profiles
