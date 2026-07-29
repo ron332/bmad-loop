@@ -266,6 +266,13 @@ story <id>`, the same annotation a sweep bundle writes. Both sprint and stories 
 
 ### Fixed
 
+- **`scm.worktree_seed` entries are validated at policy load (#384).** An empty entry made worktree
+  provisioning resolve its copy source to the repo **root**, copying the whole project — gitignored
+  and untracked files included — into the worktree, then render as the exclude pattern `/`, which hid
+  the entire worktree from the unit's `git add -A` so nothing was ever committed. Entries must be
+  project-relative, the same rule adapter profiles and plugin manifests already apply to their own
+  seed lists; `worktree_seed` was the only unchecked source.
+
 - **The worktree git-add shield no longer hides new files in your own checkout (#384).** Worktree
   provisioning shielded the tool files it writes (`.claude/skills`, the per-CLI hook config, seeded
   configs) by appending to `.git/info/exclude` — a file shared with the main checkout and every
