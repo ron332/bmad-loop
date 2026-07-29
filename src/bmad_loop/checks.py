@@ -56,6 +56,7 @@ VALIDATE_CHECKS: frozenset[str] = frozenset(
         "queue.stories-manifest",
         "git.worktree-clean",
         "git.probe",
+        "git.exclude-legacy-pollution",
         "hooks.config-parse",
         "hooks.registered",
         "mux.backend",
